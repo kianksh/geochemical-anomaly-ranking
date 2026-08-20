@@ -51,7 +51,7 @@ geochemical-anomaly-ranking/
 1. **Clone the Repository:**
 
 ```bash
-git clone [https://github.com/YOUR_USERNAME/geochemical-anomaly-ranking.git](https://github.com/YOUR_USERNAME/geochemical-anomaly-ranking.git)
+git clone [https://github.com/kianksh/geochemical-anomaly-ranking.git](https://github.com/YOUR_USERNAME/geochemical-anomaly-ranking.git)
 cd geochemical-anomaly-ranking
 
 ```

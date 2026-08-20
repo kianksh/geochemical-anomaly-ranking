@@ -31,6 +31,37 @@ import numpy as np
 import pandas as pd
 
 
+_METADATA_KEYWORDS = {"#", "NO", "S.NO", "ID", "NAME", "X", "Y", "UNIT"}
+
+
+def _split_metadata_and_element_columns(columns):
+    """
+    Split a MultiIndex column list into a leading block of metadata
+    columns (sample id, name, coordinates, ...) and the remaining
+    element columns.
+
+    Metadata columns are identified as a *prefix*: a column counts as
+    metadata only while its name matches a known metadata keyword AND
+    every column before it was also metadata. This intentionally does
+    NOT match keywords anywhere in the file — only the file's actual
+    number of leading metadata columns. Otherwise, an element whose
+    chemical symbol happens to equal a metadata keyword (e.g. 'Y' for
+    Yttrium) would be wrongly dropped as metadata wherever it appears
+    in the element block.
+    """
+    metadata_cols = []
+    element_cols = []
+    in_metadata_block = True
+    for col in columns:
+        name = str(col[0]).strip().upper()
+        if in_metadata_block and name in _METADATA_KEYWORDS:
+            metadata_cols.append(col)
+        else:
+            in_metadata_block = False
+            element_cols.append(col)
+    return metadata_cols, element_cols
+
+
 def _ensure_output_dir(output_file: str) -> None:
     """Create the parent directory of output_file if it doesn't exist yet."""
     parent_dir = os.path.dirname(output_file)
@@ -52,10 +83,25 @@ def _read_geochem_excel(input_file: str) -> pd.DataFrame:
             f"header (Elements/Units). Original error: {exc}"
         ) from exc
 
-    if df.shape[1] <= 4:
+    metadata_cols, element_cols = _split_metadata_and_element_columns(df.columns)
+    if not metadata_cols or not element_cols:
         raise ValueError(
-            f"'{input_file}' has only {df.shape[1]} column(s); expected at least "
-            "4 metadata columns (#, Name, X, Y, ...) followed by 1+ element columns."
+            f"Could not split '{input_file}' into metadata and element columns. "
+            f"Found {len(metadata_cols)} metadata column(s) (matching keywords like "
+            f"#, Name, X, Y) and {len(element_cols)} element column(s). Check that "
+            "the first row (Elements) and second row (Units) headers are intact."
+        )
+
+    element_names = [col[0] for col in element_cols]
+    duplicate_names = sorted({name for name in element_names if element_names.count(name) > 1})
+    if duplicate_names:
+        raise ValueError(
+            "Duplicate element column name(s) found: "
+            f"{', '.join(duplicate_names)}. Every element in the pipeline is later "
+            "keyed by its name alone (in the statistics and threshold sheets), so "
+            "two columns sharing a name will silently overwrite each other's "
+            "results or crash downstream. Please rename the duplicate column(s) "
+            "in the source file to be unique, e.g. 'Zr_XRF' and 'Zr_ICP'."
         )
 
     return df
@@ -79,8 +125,7 @@ def step1_process_geochem_data_filtered(input_file: str, output_file: str) -> No
     """Summarize detection-limit ('<' / '>') occurrences per element."""
     df = _read_geochem_excel(input_file)
 
-    # Element columns start from the 5th column (index 4 onwards)
-    element_cols = df.columns[4:]
+    _, element_cols = _split_metadata_and_element_columns(df.columns)
 
     summary_data: Dict[str, Any] = {
         "Element": ["Number of <=> DL", "% Of <=> DL", "DL"]
@@ -116,7 +161,7 @@ def step1_process_geochem_data_filtered(input_file: str, output_file: str) -> No
 def step2_impute_detection_limits(input_file: str, output_file: str) -> None:
     """Impute censored (<DL / >DL) values using standard geochemistry rules."""
     df = _read_geochem_excel(input_file)
-    element_cols = df.columns[4:]
+    _, element_cols = _split_metadata_and_element_columns(df.columns)
     imputed_df: pd.DataFrame = df.copy()
 
     for col in element_cols:
@@ -130,7 +175,7 @@ def step2_impute_detection_limits(input_file: str, output_file: str) -> None:
 
         processed_series = pd.to_numeric(
             col_series_str.str.replace(r"[<>]", "", regex=True), errors="coerce"
-        )
+        ).astype("float64")
 
         if not np.isnan(dl_value):
             # '<DL' -> (3/4) * DL,  '>DL' -> (4/3) * DL
@@ -157,7 +202,7 @@ def step3_calculate_descriptive_stats(output_file: str) -> None:
         raise FileNotFoundError(f"The file {output_file} does not exist. Please run step 2 first.")
 
     df_imputed: pd.DataFrame = pd.read_excel(output_file, sheet_name="Imputed_Data", header=[0, 1], index_col=0)
-    element_cols = df_imputed.columns[4:]
+    _, element_cols = _split_metadata_and_element_columns(df_imputed.columns)
 
     stats_indicators = ["Min", "Mean", "Std.dev", "Skewness", "Kurtosis", "Max"]
     summary_data = {"Statistical Parameter": stats_indicators}
@@ -191,9 +236,7 @@ def step4_normalize_and_calc_thresholds(output_file: str) -> None:
     df_imputed: pd.DataFrame = pd.read_excel(output_file, sheet_name="Imputed_Data", header=[0, 1], index_col=0)
 
     # Separate non-element (metadata) columns so Ln isn't computed on coordinates etc.
-    metadata_keywords = ["#", "Name", "X", "Y", "Unit", "Id"]
-    metadata_cols = [col for col in df_imputed.columns if col[0] in metadata_keywords]
-    element_cols = [col for col in df_imputed.columns if col[0] not in metadata_keywords]
+    metadata_cols, element_cols = _split_metadata_and_element_columns(df_imputed.columns)
 
     working_df = df_imputed.copy()
 
@@ -264,10 +307,10 @@ def step5_optimal_geochem_thresholds(output_file: str) -> None:
     excluded_rows = ["Min", "Mean", "Std.dev", "Skewness", "Kurtosis", "Max", "X+S", "X+2S", "X+3S"]
     df_samples = df_normalized.loc[~df_normalized.index.astype(str).isin(excluded_rows)]
 
-    metadata_keywords = ["#", "Name", "X", "Y", "Unit", "Id"]
+    _, all_non_metadata_cols = _split_metadata_and_element_columns(df_samples.columns)
     element_names = [
-        col[0] for col in df_samples.columns
-        if col[0] not in metadata_keywords and not col[0].endswith("_Ln")
+        col[0] for col in all_non_metadata_cols
+        if not str(col[0]).endswith("_Ln")
     ]
 
     stats_indicators = ["Min", "Mean", "X+S", "X+2S", "X+3S", "Max"]
@@ -322,8 +365,7 @@ def step6_geochemical_ranking(output_file: str) -> None:
     df_thresholds: pd.DataFrame = pd.read_excel(output_file, sheet_name="Optimal_Thresholds")
     df_thresholds.set_index("Element", inplace=True)
 
-    metadata_keywords = ["#", "Name", "X", "Y", "Unit", "Id"]
-    element_cols = [col for col in df_imputed.columns if col[0] not in metadata_keywords]
+    _, element_cols = _split_metadata_and_element_columns(df_imputed.columns)
 
     ranked_df = df_imputed.copy()
 
@@ -341,8 +383,13 @@ def step6_geochemical_ranking(output_file: str) -> None:
 
         series_vals = pd.to_numeric(ranked_df[col], errors="coerce")
 
-        if x_s <= mean_v:
-            # Zero variance: all values equal, so all samples get the lowest rank
+        thresholds = (mean_v, x_s, x_2s, x_3s)
+        has_valid_thresholds = all(not np.isnan(v) for v in thresholds)
+        is_strictly_increasing = has_valid_thresholds and mean_v < x_s < x_2s < x_3s
+
+        if not is_strictly_increasing:
+            # Zero variance, missing stats, or thresholds tied after rounding:
+            # can't build a monotonic bin edge set, so treat as background.
             ranks = pd.Series(5, index=series_vals.index)
         else:
             # Bin boundaries use +/- infinity to guarantee monotonic coverage
@@ -417,3 +464,6 @@ def parse_args():
 if __name__ == "__main__":
     args = parse_args()
     run_pipeline(args.input, args.output)
+
+#python geochemical_anomaly_ranking.py --input data/sample_input.xlsx --output result.xlsx
+#python geochemical_anomaly_ranking.py --input C:/mohebi/geichimi2/Neyestanak_Processing1.xlsx --output C:/mohebi/geichimi2/result.xlsx
